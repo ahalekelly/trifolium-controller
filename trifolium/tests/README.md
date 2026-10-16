@@ -33,11 +33,7 @@ python -m pytest --no-build ...           # use the simulator as built
 `--dist loadgroup` in `pytest.ini`), so the image is built once and never read while another build
 writes it.
 
-`suite/test_upgrade.py` boots this build on the settings each past release saved. It reads them from
-the release tags, so it needs those in the checkout (`git fetch --tags`), and it skips without them,
-except in CI.
-
-**CI** (`.github/workflows/ci.yml`) runs the whole suite on every pull request and on `main`, on a Windows runner
+**CI** (`.github/workflows/ci.yml`) runs the whole suite on every pull request, on a Windows runner
 with the same winlibs MinGW, pinned by hash, whose 32-bit `long` matches the RP2040's. About 9
 minutes, 6 of them the suite. Each failed test becomes an error annotation on the run.
 
@@ -73,7 +69,7 @@ def test_a_preset_arms_an_unwired_board(blaster):
   wiring gives it; the pack is read on every other ADC pin), `analog(pin, raw)`,
   `magazine(capacity=, load_rate=, leave_ms=)` and `reload()` (a magazine feeding the breech, which
   the dart switch reads; it stays in across reboots), `magazine_state()`,
-  `wheel(i, kv=, loaded=, tauUp=, replies=, replyEvery=)`,
+  `wheel(i, kv=, loaded=, tauUp=, startDelaySpread=, replies=, replyEvery=)`,
   `esc_startup(ms=, restart_ms=)`, `darts(loaded=, loss_rpm=)`, `passthrough_session(ms, restore_fails=)`, `set_noinit(...)`. A switch
   can be held through power-on, too.
 - **Running:** `boot(settle_ms)`, `power_on()`, `run_ms()`, `run_until(pred, limit_ms)`,
@@ -125,12 +121,12 @@ python -m trifolium_sim.serve --preset trifolium_v1_2 --display
 This keeps a blaster running in wall-clock time. Its USB serial is `socket://127.0.0.1:5333`, which
 pyserial opens with `serial.serial_for_url()`; `ws://127.0.0.1:5335` is the same serial for a browser.
 One host at a time. A reboot drops it, as re-enumeration drops the COM port, and for a moment after
-nothing can connect. Port 5334 takes one JSON request per line for the bench: `press`, `release`, `tap`,
-`pack` (with `riseMs` for a divider still charging), `pot` (a `fraction` of its travel), `panel`,
-`peek`, `wheels`, `extends`, `wiring`,
-`power_cycle`, `power_on` (with `source` `battery` or `usb`), `state`, and `flash`, which reads a file
-off the blaster's flash. Its ESCs start up as the measured blaster's do; `--instant-escs` makes them
-answer at once, which is how the suite's own `serve.py` tests run it.
+nothing can connect. Port 5334 takes one JSON request per line for the bench: `press`, `release`,
+`tap`, `pack` (with `riseMs` for a divider still charging), `pot` (a `fraction` of its travel),
+`panel`, `peek`, `wheels`, `wheel` (the model's parameters, as `Blaster.wheel()` takes them),
+`extends`, `wiring`, `power_cycle`, `power_on` (with `source` `battery` or `usb`), `state`, and
+`flash`, which reads a file off the blaster's flash. Its ESCs start up as the measured blaster's do;
+`--instant-escs` makes them answer at once, which is how the suite's own `serve.py` tests run it.
 
 ## The simulator panel
 
@@ -178,7 +174,7 @@ tried against `serve.py` before a bench session; the walk's docstring says how.
 lower target, spin-down, a burst of single shots, and full auto, three runs each. Each capture is the
 firmware's own RPM log, the 2 s from a rev's start, saved with the setup into
 `config_dumps/rpm_<date>_<time>/`. It sets up the running profile for each scenario and puts it back
-afterwards. A new capture starts at any rev that begins from idle, including a SEMI pull after a shot,
+afterwards. A capture restarts at any rev that begins from idle, including a SEMI pull after a shot,
 which is why the shots are one pull of a burst of three.
 
 ## How faithful the simulator is
@@ -228,7 +224,8 @@ The fake board:
   reads it, as TinyUSB does, up to its 256 bytes before the host's write waits.
 - How any other blaster's motors respond. `SimFlywheel` is fitted to one v1.2 blaster's captures
   (`bench/capture_rpm.py`: two 3200 kV motors on 4S, PID control). It models the ESC's start delay
-  from rest (a fixed 80 ms here, 40-150 ms there), spin-up at the ESC's current limit (325 RPM/ms),
-  the braking spin-down, and each dart's loss (1700 RPM). It does not hunt around its target as the
-  real PID does, by 300-500 RPM at 32k, and it has none of the telemetry spikes at start-up.
+  from rest (80 ms here, or varied by `startDelaySpread` from one start to the next; 40-150 ms
+  there), spin-up at the ESC's current limit (325 RPM/ms), the braking spin-down, and each dart's
+  loss (1700 RPM). It does not hunt around its target as the real PID does, by 300-500 RPM at 32k,
+  and it has none of the telemetry spikes at start-up.
 - Integer division by zero: the PC traps where the RP2040 returns a saturated quotient.

@@ -146,6 +146,9 @@ def control(b, req):
                 else {req["names"][0]: b.peek(req["names"][0])}}
     if op == "wheels":
         return {"wheels": b.wheels()}
+    if op == "wheel":
+        b.wheel(req["index"], **{k: v for k, v in req.items() if k not in ("op", "index")})
+        return {}
     if op == "extends":
         return {"at_us": b.extends()}
     if op == "wiring":
@@ -174,8 +177,8 @@ def control(b, req):
     raise ValueError(f"unknown op {op!r}")
 
 
-CONTROL = ("press release tap pack pot magazine reload panel peek wheels extends wiring power_cycle "
-           "power_on state flash snapshot speed").split()
+CONTROL = ("press release tap pack pot magazine reload panel peek wheels wheel extends wiring "
+           "power_cycle power_on state flash snapshot speed").split()
 
 
 class Host:
