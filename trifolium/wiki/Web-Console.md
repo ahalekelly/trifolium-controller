@@ -23,6 +23,7 @@ The pages are in the sidebar. On a phone the main four are tabs along the bottom
 | **Blaster settings** | Everything shared across profiles: motors and PID, solenoid timing, battery, display, debounce, shot counting, and on firmware 2.3.0 and later the [boot rules](Device#boot-actions) and each motor's [Test, Normal and Reversed](Motors-and-PID) buttons. |
 | **Wiring** | Which pin each thing is on, with a diagram of your board where one has been drawn. Also where pin conflicts are reported, and where you change board. |
 | **RPM capture** | Records a spin-up and charts it. |
+| **Tune** | Searches flywheel gains for the fastest dependable spin-up, on the blaster itself. |
 | **Splash screen** | Upload a custom 128x64 boot image from any picture, or clear it back to the default. Takes effect next boot. On firmware 2.3.0 and later the page opens on the image the blaster holds, custom or built-in, and **Download** saves the one shown as a PNG that uploads back unchanged. |
 | **Firmware** | Flashes new firmware over USB. |
 | **Maintenance** | The resets: one profile, the blaster settings, the wiring, or everything. Each asks you to type a word first, so none happens by a stray click. |
@@ -97,3 +98,13 @@ Flywheel RPM and pack voltage go on separate axes, so a 300 mV sag under load is
 The table underneath reports, per motor, the target, the time it took to reach it, and how far past it the motor went.
 
 A rev that starts while the blaster is sending a capture goes unrecorded.
+
+## Tuning spin-up
+
+The **Tune** page finds the flywheel gains that spin up fastest without overshooting, by revving the blaster itself, hundreds of times. It needs RPM Logging on, with a capture at least the rampup timeout plus 500 ms long.
+
+Give it PID kp and ki values (it tries every pair), TBH gains, or both, and the target RPMs. Each spin-up waits for the wheels to stop and rest, sets the candidate in RAM, revs every enabled motor and reads the capture. The slower half of the candidates drops out every round; the finalists get **Spin-ups per finalist** each. Any that overshoot past **Overshoot limit %** are ruled out, and the rest rank by fewest rampup timeouts, then their second-worst spin-up time. The blaster's own settings rerun every few candidates, so drift from heat or a sagging pack shows.
+
+The run pauses when a cell reads below **Pause below V a cell**, so you can swap the pack, and when anything else stops it: SAFE, the menu, a dropped connection. It is kept in the browser, so a reload or a closed tab pauses it rather than losing it; **Resume** carries on. While it runs, **Hold to rev** and the motor buttons are off. Nothing is stored until you press **Apply** on a result, and whenever a run stops the blaster goes back to its own gains.
+
+Every capture a run takes downloads as it arrives, as `tune-<start>_set<NNN>_<what it ran>_<RPM>rpm.csv`, whatever **Save CSV files** says. **Export JSON** saves the whole run as `tune-<start>.json`, and each spin-up in it names its capture's file.

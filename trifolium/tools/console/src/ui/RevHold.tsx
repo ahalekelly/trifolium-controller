@@ -32,9 +32,11 @@ export interface RevHoldApi {
 export interface RevHoldProps {
   api: RevHoldApi;
   live: boolean;
+  /** A tune run is driving the blaster: it revs by itself, and another rev would spoil a capture. */
+  tuning: boolean;
 }
 
-export function RevHold({ api, live }: RevHoldProps) {
+export function RevHold({ api, live, tuning }: RevHoldProps) {
   const [status, setStatus] = React.useState<MotorsStatus | null>(null);
   /** Motors unticked by hand. Every enabled motor starts ticked. */
   const [unticked, setUnticked] = React.useState<Set<number>>(new Set());
@@ -65,7 +67,9 @@ export function RevHold({ api, live }: RevHoldProps) {
 
   const blocked = !live
     ? "Connect a blaster to rev it from here."
-    : !status
+    : tuning
+      ? "A tune run is driving the blaster."
+      : !status
         ? "Reading the blaster..."
         : status.menuOpen
           ? "The blaster's menu is open."

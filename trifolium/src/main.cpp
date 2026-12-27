@@ -299,6 +299,24 @@ FlywheelMotor motorArr[4] = {FlywheelMotor(&motorsObj[0]), FlywheelMotor(&motors
 
 RpmLogger rpmLogger;
 
+// The console's TUNE (serialCommands.cpp): one control mode and pair of gains for every motor, and
+// with them a rev RPM, written straight into motorArr[].revRPM. RAM alone - the stored settings never
+// see it, so no save carries it to flash. A bare TUNE, the menu opening or a reboot drops it.
+static struct
+{
+    bool active = false;
+    flywheelControlType_t control = PID_CONTROL;
+    float kp = 0;
+    float ki = 0;
+} tune;
+// Set on core 1; core 0 drops the override once the drive train is stopped.
+static volatile bool tuneClearWanted = false;
+
+static flywheelControlType_t flywheelControl()
+{
+    return tune.active ? tune.control : deviceSettings.flywheelControl;
+}
+
 void updateFiringMode();
 void cycleFiringMode();
 uint8_t selectShotProfileAtBoot();
@@ -423,15 +441,73 @@ void registerShot()
     updateRuntimeNow = true;
 }
 
-// Rebuilds motorsObj[i] from the device's PID gains/Kv/poles/voltage limit. Safe to call live.
+// Rebuilds motorsObj[i] from the device's PID gains/Kv/poles/voltage limit, TUNE's gains standing in
+// while it is active. Safe to call live.
 void applyMotorConfig()
 {
     for (int i = 0; i < 4; i++)
     {
-        motorsObj[i] = Motor(deviceSettings.motorConfig[i].kp, deviceSettings.motorConfig[i].ki,
-                             deviceSettings.motorConfig[i].motorKv,
-                             deviceSettings.motorConfig[i].motorPolesDiv2,
-                             deviceSettings.motorConfig[i].spinupTorqueLimit_mv);
+        const MotorConfig& mc = deviceSettings.motorConfig[i];
+        motorsObj[i] = Motor(tune.active ? tune.kp : mc.kp, tune.active ? tune.ki : mc.ki,
+                             mc.motorKv, mc.motorPolesDiv2, mc.spinupTorqueLimit_mv);
+    }
+}
+
+// TUNE's override, applied only while the wheels are stopped. directMotorControlActive keeps a rev
+// from starting meanwhile, as it does for the motor actions. Returns why it was refused, or nullptr.
+const char* applyTune(uint32_t revRPM, flywheelControlType_t control, float kp, float ki)
+{
+    if (!wiringLive)
+        return "no wiring configured";
+    if (!(kp >= 0 && kp <= KP_MAX && ki >= 0 && ki <= KI_MAX))
+        return "gain out of range";
+    for (int i = 0; i < 4; i++)
+    {
+        if (motorsEnabled[i] &&
+            ((int32_t)revRPM < motorRpmFloor(i) || (int32_t)revRPM > motorRpmCeiling(i)))
+            return "revRPM out of range";
+    }
+    if (menuIsOpen())
+        return "menu is open"; // it is editing the settings TUNE would stand over
+    if (directMotorControlActive)
+        return "a motor action is running";
+    directMotorControlActive = true;
+    if (!driveTrainStopped())
+    {
+        directMotorControlActive = false;
+        return "flywheels are running";
+    }
+    tune = {true, control, kp, ki};
+    tuneClearWanted = false;
+    applyMotorConfig();
+    for (int i = 0; i < 4; i++)
+    {
+        if (motorsEnabled[i])
+            motorArr[i].revRPM = revRPM;
+    }
+    directMotorControlActive = false;
+    return nullptr;
+}
+
+// A bare TUNE, or the menu opening: the blaster's own settings come back once the wheels are
+// stopped, so a console that stops a run mid-spin-up, or closes, can ask at once.
+void clearTune()
+{
+    if (tune.active)
+        tuneClearWanted = true;
+}
+
+static void dropTuneWhenStopped()
+{
+    if (!tuneClearWanted || !driveTrainStopped())
+        return;
+    tuneClearWanted = false;
+    tune.active = false;
+    applyMotorConfig();
+    for (int i = 0; i < 4; i++)
+    {
+        if (motorsEnabled[i])
+            motorArr[i].revRPM = activeProfile.revRPM[i];
     }
 }
 
@@ -1565,7 +1641,8 @@ void updateSpeedPot()
             activeProfile.revRPM[i] = rpm;
             changed = true;
         }
-        motorArr[i].revRPM = rpm;
+        if (!tune.active)
+            motorArr[i].revRPM = rpm;
     }
     if (changed)
     {
@@ -1893,6 +1970,7 @@ bool fwControlLoop()
             logger.info("State transition: ACCELERATING to IDLE, rev not allowed");
         }
     }
+    dropTuneWhenStopped();
 
     switch (flywheelState)
     {
@@ -2154,7 +2232,7 @@ bool fwControlLoop()
 
     if (enableFwControl)
     {
-        switch (deviceSettings.flywheelControl)
+        switch (flywheelControl())
         {
         case PID_CONTROL:
             for (int i = 0; i < 4; i++)
@@ -2364,7 +2442,7 @@ void resetFWControl()
     {
         if (motorsEnabled[i])
         {
-            motorArr[i].resetControl(deviceSettings.flywheelControl, deviceSettings.EMAFilter);
+            motorArr[i].resetControl(flywheelControl(), deviceSettings.EMAFilter);
         }
     }
 }

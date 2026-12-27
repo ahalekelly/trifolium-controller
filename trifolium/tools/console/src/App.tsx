@@ -17,6 +17,7 @@ import {
 } from "./schema/presets";
 import { needsPresetPicker } from "./schema/wiring";
 import { diagramForBoardId } from "./schema/wiringDiagrams";
+import { asBound, boundsToReal } from "./schema/grid";
 import { buildPatch, getByKey, setByKey } from "./schema/keyPath";
 import {
   ShotCount,
@@ -56,7 +57,8 @@ import { ProfileBar } from "./ui/ProfileBar";
 import { ProfileCopyDialog } from "./ui/ProfileCopyDialog";
 import { RawJson } from "./ui/RawJson";
 import { ResetDialog, type ResetKind, type ResetPlan } from "./ui/ResetDialog";
-import { RpmLog, downloadCsv } from "./ui/RpmLog";
+import { RpmLog } from "./ui/RpmLog";
+import { captureName, downloadCsv } from "./rpm/files";
 import { FW_CONSOLE_CONTROLS, RevHold, type MotorsStatus, type RevHoldApi } from "./ui/RevHold";
 import {
   MOTORS_LIVE_POLL_MS,
@@ -78,6 +80,9 @@ import { BUILD } from "./build";
 import { Section, type Payloads } from "./ui/Section";
 import { countFields, deriveSections, pruneToStore, type Store } from "./ui/sections";
 import { Splash, type DeviceSplash } from "./ui/Splash";
+import { DEFAULT_DRAFT, Tune } from "./ui/Tune";
+import { TuneRunner } from "./tune/runner";
+import { gainsLabel, type Gains } from "./tune/run";
 import {
   CONFIG_ACCEPT,
   Chip,
@@ -331,10 +336,28 @@ export function App() {
       }),
     [],
   );
-  // A capture can arrive while any page is open.
+  const tuneRunner = React.useMemo(
+    () => new TuneRunner(transport, (csv, name) => downloadCsv(wholeRows(csv).csv, name)),
+    [transport],
+  );
+  const tuning = React.useSyncExternalStore(tuneRunner.subscribe, tuneRunner.running);
+  const [tuneDraft, setTuneDraft] = React.useState(DEFAULT_DRAFT);
+  React.useEffect(() => {
+    if (live) tuneRunner.connected();
+  }, [live, tuneRunner]);
+  // Closing or reloading the page stops a run too, as far as one last write can get out.
+  React.useEffect(() => {
+    const abandon = () => tuneRunner.abandon();
+    window.addEventListener("pagehide", abandon);
+    return () => window.removeEventListener("pagehide", abandon);
+  }, [tuneRunner]);
+  // A finished capture lands on the RPM capture page and, with Save CSV files on, downloads,
+  // whichever page is open. A tuning run's go to the run, which saves each under its set's name.
   onCapture.current = (capture) => {
+    tuneRunner.capture(capture);
+    if (tuning) return;
     setRpmText(capture.csv);
-    if (autoSaveCaptures) downloadCsv(wholeRows(capture.csv).csv);
+    if (autoSaveCaptures) downloadCsv(wholeRows(capture.csv).csv, captureName());
     note("ok", "RPM capture finished.");
   };
 
@@ -691,6 +714,32 @@ export function App() {
     }),
     [transport],
   );
+
+  /** The largest kp and ki the device takes, off its own schema rows. */
+  const gainMax = React.useMemo(() => {
+    const max = (key: string) => {
+      const node = nodeFor(schema, key);
+      return node?.hi === undefined ? NaN : boundsToReal(asBound(node.hi), node.decimals);
+    };
+    return { kp: max("device:motorConfig[0].kp"), ki: max("device:motorConfig[0].ki") };
+  }, [schema]);
+
+  /**
+   * Stores a tuning run's winner: its control mode, and its gains on every enabled motor - TBH
+   * reads ki alone. A LOAD_DEVICE like any other, so it reboots and is read back.
+   */
+  const applyGains = async (gains: Gains) => {
+    const motors = getByKey(device, "device:motorConfig") as { enabled: boolean }[];
+    const entries: { key: string; value: unknown }[] = [
+      { key: "device:flywheelControl", value: gains.control },
+    ];
+    motors.forEach((m, i) => {
+      if (!m.enabled) return;
+      if (gains.control === "pid") entries.push({ key: `device:motorConfig[${i}].kp`, value: gains.kp });
+      entries.push({ key: `device:motorConfig[${i}].ki`, value: gains.ki });
+    });
+    if (await applyDeviceValues(entries)) note("ok", `Applied ${gainsLabel(gains)}.`);
+  };
 
   /**
    * Only a plain reboot comes back to us. The other two hand the device to something else, and the
@@ -1843,6 +1892,8 @@ export function App() {
                                 available: consoleControls,
                                 live: motorsLive,
                                 ...motorActions,
+                                // A tune run's captures would take in a motor action.
+                                busy: motorActions.busy || tuning,
                               })}
                             />
                             <EscSetup device={device} />
@@ -2001,7 +2052,30 @@ export function App() {
                   updateRequired={live && !rpmCaptureSupported}
                   autoSave={autoSaveCaptures}
                   onAutoSave={setAutoSaveCaptures}
-                  revHold={live && rpmCaptureSupported ? <RevHold api={revHoldApi} live={live} /> : null}
+                  revHold={live && rpmCaptureSupported ? <RevHold api={revHoldApi} live={live} tuning={tuning} /> : null}
+                />
+              </Box>
+            </Panel>
+          </Page>
+        );
+
+      case "tune":
+        return (
+          <Page>
+            <PageHead
+              title="Tune"
+              lede="Search flywheel gains for the fastest dependable spin-up, on the blaster itself."
+            />
+            <Panel>
+              <Box sx={{ p: 1.5 }}>
+                <Tune
+                  runner={tuneRunner}
+                  live={live}
+                  device={device}
+                  gainMax={gainMax}
+                  draft={tuneDraft}
+                  onDraft={setTuneDraft}
+                  onApply={(gains) => void applyGains(gains)}
                 />
               </Box>
             </Panel>
