@@ -17,7 +17,8 @@ import {
   type SetRecord,
 } from "../tune/run";
 import { TuneRunner } from "../tune/runner";
-import { atRank, DEFAULT_DRAFT, Results, SpinupTraces, Tune, type TuneDraft } from "./Tune";
+import { DEFAULT_DRAFT, type TuneDraft } from "../tune/draft";
+import { atRank, FOLLOW_MS, Results, SpinupTraces, Tune } from "./Tune";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -51,7 +52,7 @@ async function formText(
   await act(async () =>
     root.render(
       <Tune
-        runner={new TuneRunner({} as SerialTransport, { read: unused, write: unused }, { capture: unused, run: unused })}
+        runner={new TuneRunner({} as SerialTransport, { read: unused, write: unused }, { capture: unused, run: unused }, localStorage)}
         live
         device={DEVICE}
         gainMax={{ kp: 2, ki: 2 }}
@@ -87,7 +88,7 @@ describe("the results table", () => {
       id: "PID kp 0.2 ki 1",
       at,
       spinups: [
-        { rpm: 30000, file: "", readyMs: ms, reachMs: ms, overshootPct: 0.5, packMv: 16000, trace: [{ rpm: [0, 1, 2], full: [] }] },
+        { rpm: 30000, file: "", readyMs: ms, reachMs: ms, overshootPct: 0.5, packMv: 16000, desync: null, trace: [{ rpm: [0, 1, 2], full: [] }] },
       ],
     }));
     return run;
@@ -131,7 +132,7 @@ describe("the results table", () => {
       null,
       500,
     );
-    const spinup = { rpm: 30000, file: "", readyMs: 100, reachMs: 100, overshootPct: 9, packMv: 16000, trace: [] };
+    const spinup = { rpm: 30000, file: "", readyMs: 100, reachMs: 100, overshootPct: 9, packMv: 16000, desync: null, trace: [] };
     run.sets = ["Startup power 80 %", "Startup power 120 %"].map((id) => ({
       id,
       at: 0,
@@ -150,6 +151,14 @@ describe("the results table", () => {
       "Sets",
     ]);
     expect(host.textContent).not.toMatch(/best|9\.0%/);
+  });
+
+  it("flags a candidate that lost sync, its set a timeout", () => {
+    const run = runOf([100, 100]);
+    run.sets[1].spinups[0].desync = { motor: 3, atMs: 123, minRpm: 289 };
+    act(() => root.render(results(run)));
+    expect(cells()[1]).toBe("PID kp 0.2 ki 1 (lost sync: motor 3 fell to 289 RPM)");
+    expect(cells().slice(2)).toEqual(["1", "300 ms", "100 ms", "timeout", "0.5%", "2"]);
   });
 
   it("shows the slowest as a timeout once any set timed out, counted at the timeout in the mean", () => {
@@ -196,6 +205,7 @@ describe("the spin-up chart", () => {
         reachMs: 100,
         overshootPct: 0,
         packMv: 16000,
+        desync: null,
         trace: rpms.map((rpm) => ({ rpm, full: [[0, rpm.length]] })),
       },
     ],
@@ -279,6 +289,7 @@ describe("the spin-up chart", () => {
           reachMs: readyMs,
           overshootPct: 0,
           packMv: 0,
+          desync: null,
           trace: [{ rpm: [0, rpm], full: [[0, 2]] }],
         },
       ],
@@ -358,7 +369,7 @@ describe("the Apply button", () => {
       null,
       500,
     );
-    const spinup = { rpm: 30000, file: "", readyMs: 100, reachMs: 100, overshootPct: 0, packMv: 16000, trace: [] };
+    const spinup = { rpm: 30000, file: "", readyMs: 100, reachMs: 100, overshootPct: 0, packMv: 16000, desync: null, trace: [] };
     run.sets = [{ id: "PID kp 0.4 ki 1", at: 0, spinups: [spinup] }];
     Object.assign(run, { status: "done", applied });
     vi.stubGlobal("localStorage", { getItem: () => JSON.stringify(run) });
@@ -369,7 +380,7 @@ describe("the Apply button", () => {
     await act(async () =>
       root.render(
         <Tune
-          runner={new TuneRunner(transport, { read: unused, write: unused }, { capture: unused, run: unused })}
+          runner={new TuneRunner(transport, { read: unused, write: unused }, { capture: unused, run: unused }, localStorage)}
           live
           device={DEVICE}
           gainMax={{ kp: 2, ki: 2 }}
@@ -441,5 +452,101 @@ describe("the ESC run form", () => {
     expect(await formText(escs, { variable_pwm: "Fixed, By RPM" })).toContain(
       "PWM type By RPM is tried as PWM frequency By RPM.",
     );
+  });
+});
+
+describe("a run file", () => {
+  /** What the file holds now, and how many times it was read. */
+  let saved: { run: unknown; at: number };
+  let reads: number;
+  const getFile = async () => {
+    const { run, at } = saved;
+    return { lastModified: at, text: async () => (reads++, JSON.stringify(run)) };
+  };
+  const file = { name: "stored-run.json", getFile };
+  const grid = { ...DEFAULT_GAINS, kp: [0.4], ki: [1] };
+  const spinup = { rpm: 30000, file: "", readyMs: 100, reachMs: 100, overshootPct: 0, packMv: 16000, desync: null, trace: [] };
+  const runWith = (sets: number, status: Run["status"]) => {
+    const run = startRun({ ...DEFAULT_CONFIG, grid }, { gains: { control: "pid", kp: 0.2, ki: 0.5 }, esc: null }, null, null, 500);
+    run.sets = Array.from({ length: sets }, (_, at) => ({ id: "PID kp 0.4 ki 1", at, spinups: [spinup] }));
+    return { ...run, status };
+  };
+  let host: HTMLDivElement;
+  let root: Root;
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("localStorage", { getItem: () => null });
+    vi.stubGlobal("showOpenFilePicker", async () => [file]);
+    saved = { run: runWith(1, "running"), at: 1000 };
+    reads = 0;
+    file.getFile = getFile;
+    host = document.createElement("div");
+    root = createRoot(host);
+    const unused = () => Promise.reject(new Error("not in this test"));
+    const transport = { connected: false, chipId: null } as unknown as SerialTransport;
+    await act(async () =>
+      root.render(
+        <Tune
+          runner={new TuneRunner(transport, { read: unused, write: unused }, { capture: unused, run: unused }, localStorage)}
+          live={false}
+          device={DEVICE}
+          gainMax={{ kp: 2, ki: 2 }}
+          escs={null}
+          draft={DEFAULT_DRAFT}
+          onDraft={() => {}}
+          onApply={() => {}}
+        />,
+      ),
+    );
+    const open = [...host.querySelectorAll("button")].find((b) => b.textContent === "Open run file")!;
+    await act(async () => open.click());
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const later = () => act(async () => void (await vi.advanceTimersByTimeAsync(FOLLOW_MS)));
+
+  it("follows a run under way, without the controls of the tab's own", async () => {
+    expect(host.textContent).toMatch(/Running\. 1 of about \d+ candidate sets/);
+    expect(host.textContent).toContain("Following stored-run.json");
+    expect(host.querySelector("tbody tr td:nth-child(2)")!.textContent).toBe("PID kp 0.4 ki 1");
+    const buttons = () => [...host.querySelectorAll("button")].map((b) => b.textContent);
+    expect(buttons()).toEqual(["Close"]);
+
+    await later();
+    expect(reads).toBe(1); // unchanged, so not read again
+    saved = { run: runWith(2, "done"), at: 2000 };
+    await later();
+    expect(host.textContent).toMatch(/Done\. 2 of about/);
+    expect(host.textContent).toContain("From stored-run.json");
+    // A done run is not checked again.
+    saved = { run: runWith(3, "done"), at: 3000 };
+    await later();
+    expect(reads).toBe(2);
+
+    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Close")!.click());
+    expect(buttons()).toContain("Open run file");
+  });
+
+  it("keeps following through a read that fails, as one caught mid-save can", async () => {
+    file.getFile = async () => {
+      throw new Error("The file changed while it was read.");
+    };
+    await later();
+    expect(host.textContent).toContain("stored-run.json could not be read: The file changed");
+    expect(host.textContent).toContain("Running.");
+    file.getFile = getFile;
+    saved = { run: runWith(2, "running"), at: 2000 };
+    await later();
+    expect(host.textContent).not.toContain("could not be read");
+    expect(host.textContent).toMatch(/Running\. 2 of about/);
+  });
+
+  it("says when the file is not a run this build reads", async () => {
+    saved = { run: { ...runWith(1, "done"), version: 1 }, at: 2000 };
+    await later();
+    expect(host.textContent).toContain("stored-run.json is not a run this build of the console can read");
   });
 });

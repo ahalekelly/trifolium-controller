@@ -14,20 +14,24 @@ import TextField from "@mui/material/TextField";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Typography from "@mui/material/Typography";
-import { accepted, parseShown, shown, type EscField } from "../esc/layouts";
+import { shown } from "../esc/layouts";
+import type { EscRow } from "../esc/rows";
 import type { EscSettings } from "../esc/session";
 import {
   BASELINE,
   BASELINE_BLOCK,
   baselineOf,
+  DESYNC_BELOW,
+  DESYNC_MS,
+  DESYNC_REACHED,
   ESC_REACH,
   countsFor,
-  DEFAULT_CONFIG,
-  DEFAULT_GAINS,
   gainsLabel,
   overshootLimit,
   plannedRun,
   rankingOf,
+  readRun,
+  runName,
   startingId,
   scoreOf,
   scoresOf,
@@ -36,8 +40,6 @@ import {
   timeOf,
   TRACE_STEP,
   type Candidate,
-  type EscGrid,
-  type EscValues,
   type Gains,
   type GainsGrid,
   type Run,
@@ -48,7 +50,7 @@ import {
 } from "../tune/run";
 import { runSettings, type TuneRunner } from "../tune/runner";
 import { standing, type SetScore, type Standing } from "../tune/search";
-import { escRows, type EscRow } from "./EscSettings";
+import { configOf, searchableRows, takes, type Form, type TuneDraft } from "../tune/draft";
 import { Fieldset } from "./Section";
 import { RpmChart, type Series } from "./RpmChart";
 
@@ -73,123 +75,6 @@ const COLOURS = [
 const SPINUP_S = 5;
 /** And of one ESC write: into passthrough, the write, and back to a blaster that answers. */
 const ESC_WRITE_S = 15;
-
-/** The form's text for a config, and back. */
-type Form = Record<"kp" | "ki" | "tbh" | "rpms" | "n" | "overshootLimitPct" | "cellV", string>;
-
-/** The search form as typed, kept by App so it outlasts a visit to another page. */
-export interface TuneDraft {
-  kind: TuneConfig["grid"]["kind"];
-  mode: GainsGrid["mode"];
-  /** An ESC grid's: one setting changed at a time, or every combination. */
-  oneAtATime: boolean;
-  form: Form;
-  /** Each ESC setting's values to try, as typed, by AM32 field name. */
-  esc: Record<string, string>;
-}
-
-export const DEFAULT_DRAFT: TuneDraft = {
-  kind: "gains",
-  mode: DEFAULT_GAINS.mode,
-  oneAtATime: false,
-  form: {
-    kp: DEFAULT_GAINS.kp.join(", "),
-    ki: DEFAULT_GAINS.ki.join(", "),
-    tbh: DEFAULT_GAINS.tbh.join(", "),
-    rpms: DEFAULT_CONFIG.rpms.join(", "),
-    n: String(DEFAULT_CONFIG.n),
-    overshootLimitPct: String(DEFAULT_GAINS.overshootLimitPct),
-    cellV: String(DEFAULT_CONFIG.pauseCellMv / 1000),
-  },
-  esc: {},
-};
-
-/** The settings an ESC run can vary: the searchable ones every ESC has. */
-const searchableRows = (escs: EscSettings[]): EscRow[] =>
-  escRows(escs).filter((r) => r.field.searchable && r.raws.every((raw) => raw !== null));
-
-/** What a field's values to try take: what parseShown() does, and the field's `instead`. */
-const takes = (field: EscField) =>
-  accepted(field) + (field.instead ? `, or ${field.instead.label}` : "");
-
-/**
- * A value typed to try for `field`, as the writes it makes, or what is wrong with it. A value
- * another field's `instead` makes is that field's to try.
- */
-function searchValue(field: EscField, text: string, rows: EscRow[]): EscValues | string {
-  if (field.instead && text.trim().toLowerCase() === field.instead.label.toLowerCase()) {
-    return field.instead.writes;
-  }
-  const raw = parseShown(field, text);
-  if (raw === null) return `${field.label} takes ${takes(field)}.`;
-  const owner = rows.find((r) => r.field.instead?.writes[field.name] === raw)?.field;
-  if (owner) {
-    const as = `${owner.label} ${owner.instead!.label}`;
-    return `${field.label} ${shown(field, raw)} is tried as ${as}.`;
-  }
-  return { [field.name]: raw };
-}
-
-/** Comma- or space-separated numbers, or null if any is not one. */
-const listOf = (text: string): number[] | null => {
-  const items = text.split(/[\s,]+/).filter(Boolean).map(Number);
-  return items.length && items.every(Number.isFinite) ? items : null;
-};
-
-/** The grid the form describes, or what is wrong with it. */
-function gridOf(
-  { kind, mode, oneAtATime, form, esc }: TuneDraft,
-  gainMax: { kp: number; ki: number },
-  rows: EscRow[],
-): TuneConfig["grid"] | string {
-  if (kind === "esc") {
-    const fields: EscGrid["fields"] = [];
-    for (const { field } of rows) {
-      const typed = (esc[field.name] ?? "").split(",").filter((t) => t.trim());
-      if (typed.length === 0) continue;
-      const values: EscValues[] = [];
-      for (const text of typed) {
-        const value = searchValue(field, text, rows);
-        if (typeof value === "string") return value;
-        if (!values.some((v) => JSON.stringify(v) === JSON.stringify(value))) values.push(value);
-      }
-      fields.push({ field, values });
-    }
-    if (fields.length === 0) return "List values to try for at least one setting.";
-    return { kind, fields, oneAtATime };
-  }
-  const [kp, ki, tbh] = [form.kp, form.ki, form.tbh].map(listOf);
-  const within = (values: number[] | null, max: number) =>
-    values !== null && values.every((v) => v >= 0 && v <= max);
-  if (mode !== "tbh" && !(within(kp, gainMax.kp) && within(ki, gainMax.ki))) {
-    return `PID gains are numbers from 0: kp up to ${gainMax.kp}, ki up to ${gainMax.ki}.`;
-  }
-  if (mode !== "pid" && !within(tbh, gainMax.ki)) {
-    return `TBH gains are numbers from 0 to ${gainMax.ki}.`;
-  }
-  const overshootLimitPct = Number(form.overshootLimitPct);
-  if (!(overshootLimitPct >= 0)) return "The overshoot limit is a percentage.";
-  return { kind, mode, kp: kp ?? [], ki: ki ?? [], tbh: tbh ?? [], overshootLimitPct };
-}
-
-/** The config the form describes, or what is wrong with it. */
-function configOf(
-  draft: TuneDraft,
-  gainMax: { kp: number; ki: number },
-  rows: EscRow[],
-): TuneConfig | string {
-  const grid = gridOf(draft, gainMax, rows);
-  if (typeof grid === "string") return grid;
-  const { form } = draft;
-  const rpms = listOf(form.rpms);
-  const [n, cellV] = [form.n, form.cellV].map(Number);
-  if (!rpms || !rpms.every((r) => Number.isInteger(r) && r > 0)) {
-    return "Target RPMs are whole numbers.";
-  }
-  if (!Number.isInteger(n) || n < 2) return "Spin-ups per candidate is a whole number, at least 2.";
-  if (!(cellV > 0)) return "The cell voltage to pause at is in volts.";
-  return { grid, rpms, n, pauseCellMv: Math.round(cellV * 1000) };
-}
 
 const cellSx = { py: 0.25, px: 1 };
 
@@ -295,12 +180,7 @@ export function Results({
             {box(id, nameOf(id))}
             <TableCell sx={cellSx}>
               {nameOf(id)}
-              {(id === same || !s.qualified) && (
-                <Typography component="span" sx={{ fontSize: "inherit", fontStyle: "italic" }}>
-                  {" "}
-                  ({id === same ? "starting settings" : `overshoots past ${limit}%`})
-                </Typography>
-              )}
+              <Flags text={flagsOf(id === same, s, limit)} />
             </TableCell>
             <StandingCells s={s} scores={scores[id] ?? []} overshoot={overshoot} />
           </TableRow>
@@ -310,6 +190,7 @@ export function Results({
             {box(BASELINE, "the baseline")}
             <TableCell sx={{ ...cellSx, fontStyle: "italic" }}>
               Baseline: {settingsLabel(run.config.grid, run.baseline)}
+              <Flags text={flagsOf(false, standing(scores[BASELINE], limit), limit)} />
             </TableCell>
             <StandingCells
               s={standing(scores[BASELINE], limit)}
@@ -333,16 +214,35 @@ const DRAWN: { value: Drawn; label: string }[] = [
   { value: "slowest", label: "Slowest" },
 ];
 
+const Flags = ({ text }: { text: string | null }) =>
+  text && (
+    <Typography component="span" sx={{ fontSize: "inherit", fontStyle: "italic" }}>
+      {" "}
+      ({text})
+    </Typography>
+  );
+
+/** What sets a candidate's row apart, or null: the starting settings, or what rules it out. */
+function flagsOf(starting: boolean, s: Standing, limit: number | null): string | null {
+  const flags = [
+    starting && "starting settings",
+    s.desync && `lost sync: motor ${s.desync.motor} fell to ${s.desync.minRpm} RPM`,
+    s.overshoots && `overshoots past ${limit}%`,
+  ].filter((f) => f);
+  return flags.length > 0 ? flags.join("; ") : null;
+}
+
 /**
- * The spin-up at `drawn`'s rank by `time`, a timeout slowest: the lower median of an even count, so
- * always one that ran.
+ * The spin-up at `drawn`'s rank by `time`, a timeout or a loss of sync slowest, as the score has
+ * them: the lower median of an even count, so always one that ran.
  */
 export function atRank(
   spinups: Spinup[],
   drawn: Exclude<Drawn, "all">,
   time: (s: Spinup) => number | null,
 ): Spinup {
-  const sorted = [...spinups].sort((a, b) => (time(a) ?? Infinity) - (time(b) ?? Infinity));
+  const key = (s: Spinup) => (s.desync ? Infinity : (time(s) ?? Infinity));
+  const sorted = [...spinups].sort((a, b) => key(a) - key(b));
   const last = sorted.length - 1;
   const index = { median: last >> 1, secondSlowest: Math.max(0, last - 1), slowest: last }[drawn];
   return sorted[index];
@@ -415,7 +315,10 @@ export const SpinupTraces = React.memo(function SpinupTraces({
         const series: Series[] = checked.map((id) => {
           const name = id === BASELINE ? "Baseline" : candidates.find((c) => c.id === id)!.name;
           const colour = colourOf(candidates, same, id);
-          const spinups = sets.filter((s) => countsFor(s, id, same)).map((s) => s.spinups[k]);
+          // A set stops at the spin-up where a motor lost sync.
+          const spinups = sets
+            .filter((s) => countsFor(s, id, same))
+            .flatMap((s) => s.spinups[k] ?? []);
           const lines = (traces: MotorTrace[]) => {
             const parts = traces.map(byThrottle);
             return { lines: parts.map((p) => p.solid), dashed: parts.map((p) => p.dashed) };
@@ -425,7 +328,7 @@ export const SpinupTraces = React.memo(function SpinupTraces({
           }
           const one = atRank(spinups, drawn, time);
           const ms = time(one);
-          const label = `${name} (${ms === null ? "timeout" : `${ms} ms`})`;
+          const label = `${name} (${one.desync ? "lost sync" : ms === null ? "timeout" : `${ms} ms`})`;
           return { name: label, colour, ...lines(one.trace) };
         });
         return (
@@ -451,7 +354,7 @@ function driftOf(run: Run): string | null {
   let lastCandidate = ids.length - 1;
   while (lastCandidate >= 0 && ids[lastCandidate] === BASELINE) lastCandidate--;
   const scored = (sets: SetRecord[]) =>
-    sets.map((s) => scoreOf(s, run.rampupTimeoutMs, timeOf(run.config.grid)));
+    sets.map((s) => scoreOf(s, run));
   const shown = (scores: SetScore[]) =>
     scores.map((s) => (s.timedOut ? "timeout" : `${s.ms}`)).join(", ") + " ms";
   const first = scored(run.sets.slice(0, firstCandidate < 0 ? ids.length : firstCandidate));
@@ -541,13 +444,13 @@ export function Tune({
   const driving = React.useSyncExternalStore(runner.subscribe, runner.running);
   /** Why the last Start did not start. */
   const [failed, setFailed] = React.useState<string | null>(null);
-  const [checked, setChecked] = React.useState<string[]>([]);
+  /** A run file being shown in place of the tab's own run. */
+  const [file, setFile] = React.useState<FileSystemFileHandle | null>(null);
   const { kind, mode, form } = draft;
   const rows = React.useMemo(() => (escs ? searchableRows(escs) : []), [escs]);
   const config = configOf(draft, gainMax, rows);
   const settings = runSettings(device);
   const baseline = baselineOf(device);
-  const current = run === null || run === "unreadable" ? null : run;
   // Running a plan through takes a while for a big grid, so each is worked out once.
   const draftKey = JSON.stringify([config, baseline]);
   const draftPlan = React.useMemo(() => {
@@ -561,7 +464,6 @@ export function Tune({
     const draftRun = startRun(config, { gains: baseline, esc }, null, null, 0);
     return { count: draftRun.candidates.length, ...plannedRun(draftRun) };
   }, [draftKey, rows]);
-  const runPlan = React.useMemo(() => current && plannedRun(current), [current?.candidates]);
   const field = (key: keyof Form, label: string, width = 160) => (
     <TextField
       size="small"
@@ -576,6 +478,8 @@ export function Tune({
       {activity}
     </Typography>
   );
+  const openRun = <OpenRunFile onOpen={setFile} />;
+  if (file) return <RunFile file={file} onClose={() => setFile(null)} />;
 
   if (run === "unreadable") {
     return (
@@ -695,6 +599,10 @@ export function Tune({
               {kind === "gains"
                 ? ", and one whose second-worst overshoot passes the limit cannot win. "
                 : ". "}
+              A motor that reaches {DESYNC_REACHED * 100}% of target, then stays below{" "}
+              {DESYNC_BELOW * 100}% for {DESYNC_MS} ms before the rev ends, has lost sync: its
+              candidate gets no more spin-ups and cannot win, and on the blaster's own settings
+              the run pauses.{" "}
               {kind === "esc"
                 ? `An ESC run times a spin-up to the slower wheel reaching ${ESC_REACH * 100}% of ` +
                   "target, the climb the ESCs decide; one that does not within the rampup timeout " +
@@ -729,6 +637,7 @@ export function Tune({
               >
                 Start
               </Button>
+              {openRun}
             </Box>
           </Stack>
         </Fieldset>
@@ -736,13 +645,91 @@ export function Tune({
     );
   }
 
+  const best = run.status === "done" ? rankingOf(run)[0] : null;
+  // Nothing to apply when even the best overshoots past the limit.
+  const winner = best?.standing.qualified ? run.candidates.find((c) => c.id === best.id)! : null;
+  return (
+    <RunView
+      run={run}
+      status={
+        <>
+          {activityLine}
+          {run.restoreEscs && run.status !== "running" && activity === null && (
+            <Alert severity="warning" sx={{ py: 0 }}>
+              The ESCs may still hold a candidate's settings. Their own settings go back when this
+              run's blaster next connects, or on Discard.
+            </Alert>
+          )}
+        </>
+      }
+      actions={
+        <>
+          {run.status === "running" && (
+            <Button size="small" variant="outlined" onClick={() => runner.pause()}>
+              Pause
+            </Button>
+          )}
+          {run.status === "paused" && (
+            <Button
+              size="small"
+              variant="contained"
+              disabled={!live || driving}
+              onClick={() => runner.resume(device)}
+            >
+              Resume
+            </Button>
+          )}
+          {winner && (
+            <Button
+              size="small"
+              variant="contained"
+              disabled={!live || driving || run.applied}
+              onClick={() =>
+                winner.esc ? void runner.applyEsc(winner) : runner.applyGains(winner, onApply)
+              }
+            >
+              {run.applied ? "Applied" : "Apply"} {winner.name}
+            </Button>
+          )}
+          {run.status !== "running" && (
+            <Button
+              size="small"
+              variant="outlined"
+              disabled={driving || (run.restoreEscs && !live)}
+              onClick={() => void runner.discard()}
+            >
+              Discard run
+            </Button>
+          )}
+          {/* Not while running: a file shown in its place would hide its Pause. */}
+          {run.status !== "running" && openRun}
+        </>
+      }
+    />
+  );
+}
+
+/**
+ * A run's progress, results and spin-up charts: the tab's own run, with its controls as `actions`,
+ * or one read from a file.
+ */
+function RunView({
+  run,
+  status,
+  actions,
+}: {
+  run: Run;
+  /** Under the progress line: what is going on now. */
+  status: React.ReactNode;
+  actions: React.ReactNode;
+}) {
+  const [checked, setChecked] = React.useState<string[]>([]);
+  // Once a run, which a file followed is parsed afresh on every change.
+  const plan = React.useMemo(() => plannedRun(run), [runName(run)]);
   const candidateSets = run.sets.filter((s) => s.id !== BASELINE).length;
   const lastSet = run.sets[run.sets.length - 1];
   const packV = lastSet && Math.min(...lastSet.spinups.map((s) => s.packMv)) / 1000;
   const drift = driftOf(run);
-  const best = run.status === "done" ? rankingOf(run)[0] : null;
-  // Nothing to apply when even the best overshoots past the limit.
-  const winner = best?.standing.qualified ? run.candidates.find((c) => c.id === best.id)! : null;
   const escRun = run.config.grid.kind === "esc";
   return (
     <Stack spacing={1.25}>
@@ -750,20 +737,14 @@ export function Tune({
         <Stack spacing={1} sx={{ pt: 1 }}>
           <Typography variant="body2">
             {{ done: "Done.", running: "Running.", paused: "Paused." }[run.status]}{" "}
-            {candidateSets} of about {runPlan!.sets} candidate sets
+            {candidateSets} of about {plan.sets} candidate sets
             {lastSet ? `, pack ${packV.toFixed(2)} V` : ""}.
-            {escRun && ` ${run.escWrites} of about ${runPlan!.writes} planned ESC writes.`}
+            {escRun && ` ${run.escWrites} of about ${plan.writes} planned ESC writes.`}
           </Typography>
-          {activityLine}
+          {status}
           {run.note && (
             <Alert severity="info" sx={{ py: 0 }}>
               {run.note}
-            </Alert>
-          )}
-          {run.restoreEscs && run.status !== "running" && activity === null && (
-            <Alert severity="warning" sx={{ py: 0 }}>
-              The ESCs may still hold a candidate's settings. Their own settings go back when this
-              run's blaster next connects, or on Discard.
             </Alert>
           )}
           {drift && (
@@ -772,43 +753,7 @@ export function Tune({
             </Typography>
           )}
           <Stack direction="row" spacing={1}>
-            {run.status === "running" && (
-              <Button size="small" variant="outlined" onClick={() => runner.pause()}>
-                Pause
-              </Button>
-            )}
-            {run.status === "paused" && (
-              <Button
-                size="small"
-                variant="contained"
-                disabled={!live || driving}
-                onClick={() => runner.resume(device)}
-              >
-                Resume
-              </Button>
-            )}
-            {winner && (
-              <Button
-                size="small"
-                variant="contained"
-                disabled={!live || driving || run.applied}
-                onClick={() =>
-                  winner.esc ? void runner.applyEsc(winner) : runner.applyGains(winner, onApply)
-                }
-              >
-                {run.applied ? "Applied" : "Apply"} {winner.name}
-              </Button>
-            )}
-            {run.status !== "running" && (
-              <Button
-                size="small"
-                variant="outlined"
-                disabled={driving || (run.restoreEscs && !live)}
-                onClick={() => void runner.discard()}
-              >
-                Discard run
-              </Button>
-            )}
+            {actions}
           </Stack>
         </Stack>
       </Fieldset>
@@ -826,5 +771,122 @@ export function Tune({
         </Stack>
       </Fieldset>
     </Stack>
+  );
+}
+
+declare global {
+  interface Window {
+    /** The File System Access API's, in Chromium browsers only. */
+    showOpenFilePicker?(options: {
+      types: { description: string; accept: Record<string, string[]> }[];
+    }): Promise<FileSystemFileHandle[]>;
+  }
+}
+
+/** How often a run file not yet done is checked for changes. */
+export const FOLLOW_MS = 2000;
+
+/**
+ * Opens a run's JSON: the CLI's stored-run.json, or a tune-<start>.json either saves. A file handle
+ * rather than a file input, as only a handle reads the file again once it changes.
+ */
+function OpenRunFile({ onOpen }: { onOpen: (file: FileSystemFileHandle) => void }) {
+  const [failed, setFailed] = React.useState<string | null>(null);
+  const open = async () => {
+    setFailed(null);
+    if (!window.showOpenFilePicker) {
+      setFailed("Opening a run file needs a Chromium browser, such as Chrome or Edge.");
+      return;
+    }
+    try {
+      const types = [{ description: "Tune run", accept: { "application/json": [".json"] } }];
+      const [file] = await window.showOpenFilePicker({ types });
+      onOpen(file);
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") setFailed((e as Error).message);
+    }
+  };
+  return (
+    <>
+      <Button size="small" variant="outlined" onClick={() => void open()} sx={{ ml: 1 }}>
+        Open run file
+      </Button>
+      {failed && (
+        <Alert severity="error" sx={{ py: 0, mt: 1 }}>
+          {failed}
+        </Alert>
+      )}
+    </>
+  );
+}
+
+/**
+ * A run read from a file, as the tab shows its own but with nothing to drive: following one the CLI
+ * is running, by reading the file again whenever it changes until the run is done.
+ */
+export function RunFile({ file, onClose }: { file: FileSystemFileHandle; onClose: () => void }) {
+  const [read, setRead] = React.useState<{ run: Run; savedAt: number } | null>(null);
+  /** Why the last read failed: the file gone, or caught as the CLI replaced it, which passes. */
+  const [failed, setFailed] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let savedAt = -1;
+    const check = async () => {
+      try {
+        const got = await file.getFile();
+        if (stopped) return;
+        if (got.lastModified !== savedAt) {
+          const run = readRun(await got.text());
+          if (stopped) return;
+          if (run === "unreadable") {
+            setRead(null);
+            setFailed(`${file.name} is not a run this build of the console can read.`);
+            return;
+          }
+          savedAt = got.lastModified;
+          setRead({ run, savedAt });
+          setFailed(null);
+          if (run.status === "done") return;
+        }
+      } catch (e) {
+        if (stopped) return;
+        setFailed(`${file.name} could not be read: ${(e as Error).message}`);
+      }
+      timer = setTimeout(() => void check(), FOLLOW_MS);
+    };
+    void check();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [file]);
+  const close = (
+    <Button size="small" variant="outlined" onClick={onClose}>
+      Close
+    </Button>
+  );
+  const problem = failed && (
+    <Alert severity="error" action={read ? undefined : close} sx={{ py: 0 }}>
+      {failed}
+    </Alert>
+  );
+  if (read === null) return problem;
+  const saved = new Date(read.savedAt).toLocaleTimeString();
+  return (
+    <RunView
+      run={read.run}
+      status={
+        <>
+          <Typography variant="body2" color="text.secondary">
+            {read.run.status === "done"
+              ? `From ${file.name}, saved at ${saved}.`
+              : `Following ${file.name}, last saved at ${saved}.`}
+          </Typography>
+          {problem}
+        </>
+      }
+      actions={close}
+    />
   );
 }

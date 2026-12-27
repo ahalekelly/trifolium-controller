@@ -41,6 +41,7 @@ import {
   type EscValues,
   type Gains,
   type Run,
+  type RunStore,
   type Saved,
   type Spinup,
   type TuneConfig,
@@ -122,6 +123,7 @@ export class TuneRunner {
     private transport: SerialTransport,
     private escs: EscIo,
     private files: RunFiles,
+    private store: RunStore,
   ) {}
 
   subscribe = (listener: () => void) => {
@@ -140,12 +142,12 @@ export class TuneRunner {
   load() {
     if (this.loaded) return;
     this.loaded = true;
-    this.run = loadRun();
+    this.run = loadRun(this.store);
   }
 
   private set(run: Run | null) {
     this.run = run;
-    saveRun(run);
+    saveRun(this.store, run);
     this.notify();
   }
 
@@ -191,6 +193,8 @@ export class TuneRunner {
    */
   async start(config: TuneConfig, gains: Gains, device: unknown) {
     if (this.working) throw new Error("a run is already going");
+    // Cleared here rather than in loop(), so a pause asked for while the ESCs are read holds.
+    this.pauseWanted = false;
     const settings = runSettings(device);
     if (typeof settings === "string") throw new Error(settings);
     let escs: EscRecord[] | null = null;
@@ -217,6 +221,7 @@ export class TuneRunner {
       this.change({ note: other });
       return;
     }
+    this.pauseWanted = false;
     this.change({ status: "running", note: null });
     void this.loop(null, device);
   }
@@ -282,7 +287,7 @@ export class TuneRunner {
    * A blaster just connected: whatever TUNE a dropped link left on it goes, and so do ESC settings a
    * run that lost its link or its page owes back.
    */
-  connected() {
+  async connected() {
     this.load();
     if (this.working) return;
     const other = this.otherBlaster();
@@ -290,10 +295,10 @@ export class TuneRunner {
       if (this.run.restoreEscs || this.run.status === "paused") this.change({ note: other });
     }
     if (other || this.run === null || this.run === "unreadable" || !this.run.restoreEscs) {
-      void this.untune();
+      await this.untune();
       return;
     }
-    void this.drive(async () => {
+    await this.drive(async () => {
       await this.untune();
       await this.settle();
     });
@@ -303,9 +308,9 @@ export class TuneRunner {
    * The page is going: the bare TUNE goes out with no time to hear the answer - unless an ESC
    * session has the port, where a line would land in the ESCs' passthrough.
    */
-  abandon() {
+  async abandon() {
     if (this.working && this.activity === null && this.transport.connected) {
-      void this.transport.sendLine("TUNE");
+      await this.transport.sendLine("TUNE");
     }
   }
 
@@ -381,7 +386,6 @@ export class TuneRunner {
    */
   private async loop(loaded: string | null, device: unknown) {
     this.setWorking(true);
-    this.pauseWanted = false;
     try {
       const settings = runSettings(device);
       if (typeof settings === "string") throw new Error(settings);
@@ -424,8 +428,18 @@ export class TuneRunner {
             return this.spinup(...args);
           });
           spinups.push(spinup);
+          if (spinup.desync) break;
         }
         this.change({ sets: [...run.sets, { id: next, at: Date.now(), spinups }] });
+        const { rpm, desync } = spinups[spinups.length - 1];
+        if (desync) {
+          const lost = `motor ${desync.motor} lost sync at ${rpm} RPM, ${desync.atMs} ms in, falling to ${desync.minRpm} RPM.`;
+          // The baseline still runs its sets, so the person at the blaster decides whether it goes on.
+          if (next === BASELINE) {
+            throw new Error(`On the blaster's own settings, ${lost} Resume to carry on, or Discard.`);
+          }
+          this.transport.log("err", `${(trial as Candidate).name}: ${lost} It gets no more spin-ups.`);
+        }
         const cellMv = Math.min(...spinups.map((s) => s.packMv)) / settings.cells;
         if (cellMv < run.config.pauseCellMv) {
           throw new Error(
