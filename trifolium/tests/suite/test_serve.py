@@ -226,5 +226,7 @@ def test_renewals_queued_while_serve_py_was_held_up_reach_the_blaster_as_far_apa
     server = Server(b, 0, 0)
     held_up_since = time.time() - 1.5
     server.paced_from = (held_up_since, b.now_us)
-    server._deliver([(held_up_since + k / 10, b"REV_HOLD 10\n") for k in range(15)])
+    commands = [b"REV_HOLD 10\n", *([b"REV_RENEW\n"] * 14)]
+    server._deliver([(held_up_since + k / 10, command)
+                     for k, command in enumerate(commands)])
     assert b.peek("flywheelState") == FULLSPEED
